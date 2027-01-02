@@ -1,4 +1,6 @@
 import os
+import re
+import shlex
 import subprocess
 import sys
 import requests
@@ -21,13 +23,25 @@ GRAFANA_URL = "http://localhost:3000"
 PROM_URL = "http://localhost:9090"
 EXPORTER_URL = "http://localhost:8000"
 
+# Masks credential-looking values in command strings and subprocess output
+# before they are written to logs.
+_SECRET_IN_TEXT = re.compile(
+    r"(?i)(?P<key>(?<![A-Za-z0-9])(?:pass(?:word|wd|code|phrase)?|token|secret|api[_-]?key|credential|auth[_-]?key)\b)"
+    r"(?P<sep>\s*[=:]\s*|\s+)"
+    r"(?P<val>\"[^\"]*\"|'[^']*'|[^\s\"'-][^\s]*)"
+)
+
+def _redact_sensitive(text: str) -> str:
+    """Return text with credential-like values replaced by '***'."""
+    return _SECRET_IN_TEXT.sub(lambda m: f"{m.group('key')}{m.group('sep')}***", text)
+
 def create_dicoding_txt_files():
     print("\n[0/4] Creating Dicoding link files...")
     repo_url = f"https://github.com/{GITHUB_USER}/{PROJECT_NAME}"
     (REPO_ROOT / f"Eksperimen_SML_{GITHUB_USER}.txt").write_text(repo_url)
     (REPO_ROOT / "Workflow-CI.txt").write_text(repo_url)
 
-def run_cmd(cmd, cwd=REPO_ROOT, env=None, check=False):
+def run_cmd(cmd, cwd=REPO_ROOT, env=None, check=False, input=None):
     """
     Execute a shell command with logging.
 
@@ -41,19 +55,23 @@ def run_cmd(cmd, cwd=REPO_ROOT, env=None, check=False):
         Additional environment variables
     check : bool
         If True, raise exception on non-zero exit code
+    input : str, optional
+        Data to pass to the command's standard input (use for secrets
+        instead of embedding them in the command line)
 
     Returns
     -------
     subprocess.CompletedProcess
         Result object with stdout, stderr, returncode
     """
-    print(f"> Running: {cmd}")
+    print(f"> Running: {_redact_sensitive(cmd)}")
     merged_env = {**os.environ, **(env or {})}
     result = subprocess.run(
-        cmd, shell=True, cwd=cwd, capture_output=True, text=True, env=merged_env
+        cmd, shell=True, cwd=cwd, capture_output=True, text=True,
+        env=merged_env, input=input
     )
     if result.returncode != 0:
-        print(f"Error executing command: {result.stderr}", file=sys.stderr)
+        print(f"Error executing command: {_redact_sensitive(result.stderr)}", file=sys.stderr)
         if check:
             raise subprocess.CalledProcessError(result.returncode, cmd, result.stdout, result.stderr)
     return result
@@ -173,9 +191,10 @@ def setup_docker(username: str, password: str) -> bool:
     """
     print("\n[3/4] Building & Pushing Docker Image...")
     try:
-        # Docker login
-        login_cmd = f'echo "{password}" | docker login -u "{username}" --password-stdin'
-        run_cmd(login_cmd, check=True)
+        # Docker login: pass the password via stdin so it never appears in the
+        # command line, process list, logs, or subprocess error output.
+        login_cmd = f"docker login -u {shlex.quote(username)} --password-stdin"
+        run_cmd(login_cmd, input=password, check=True)
 
         image_name = f"{username}/pokerhand-model"
         python_cmd = ".venv/bin/python" if (REPO_ROOT / ".venv" / "bin" / "python").exists() else "python"
